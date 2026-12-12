@@ -2858,8 +2858,8 @@ static ZMIJ_INLINE char* do_write(uint64_t bin_sig, int64_t bin_exp,
       return buffer + 3;
     }
     if (bin_sig == 0) {
-      memcpy(buffer, "0", 2);
-      return buffer + 1;
+      memcpy(buffer, "0.0", 4);
+      return buffer + 3;
     }
     dec = num_bits == 64 ? to_decimal_double(bin_sig, 1, true, d)
                          : to_decimal_float((uint32_t)bin_sig, 1, true, d);
@@ -2936,9 +2936,12 @@ static ZMIJ_INLINE char* do_write(uint64_t bin_sig, int64_t bin_exp,
       // The point can push BCD[15] outside the vector to buffer[16], so write
       // it unconditionally (otherwise it's in-vector or overwritten below).
       buffer[bcd_size] = (char)_mm_extract_epi8(digits, 15);
-      start[layout->point_pos] = '.';
+      char *point = start + layout->point_pos;
+      *point = '.';
       buffer[layout->last_digit_pos[extra_digit]] = last_digit_char;
-      return buffer + layout->end_pos[num_digits + extra_digit - 1];
+      char *end = buffer + layout->end_pos[num_digits + extra_digit - 1];
+      end[1] = '0';
+      return end + (point == end ? 2 : 0);
     }
 #endif  // ZMIJ_USE_SSE4_1
     if (num_bits == 64)
@@ -2946,10 +2949,12 @@ static ZMIJ_INLINE char* do_write(uint64_t bin_sig, int64_t bin_exp,
     else
       write_digits_float(buffer, dig32.digits, !extra_digit);
     buffer[bcd_size + extra_digit - 1] = last_digit_char;
-    unsigned point_pos = layout->point_pos;
-    memmove(start + layout->shift_pos, start + point_pos, bcd_size);
-    start[point_pos] = '.';
-    return buffer + layout->end_pos[num_digits + extra_digit - 1];
+    char *point = start + layout->point_pos;
+    memmove(start + layout->shift_pos, point, bcd_size);
+    *point = '.';
+    char *end = buffer + layout->end_pos[num_digits + extra_digit - 1];
+    end[1] = '0';
+    return end + (point == end ? 2 : 0);
   }
 
   buffer += extra_digit;
