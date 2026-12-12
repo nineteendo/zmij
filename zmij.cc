@@ -1873,8 +1873,8 @@ auto write(char* buffer, Float value) noexcept -> char* {
   if ZMIJ_UNLIKELY (!traits::is_normal(bin_exp)) {
     if (bin_exp != 0) return write_inf_nan(buffer, bin_sig != 0);
     if (bin_sig == 0) {
-      *buffer = '0';
-      return buffer + 1;
+      memcpy(buffer, "0.0", 4);
+      return buffer + 3;
     }
     dec = ::to_decimal<Float>(bin_sig, 1, true, *d);
     // to_decimal's power of ten comes from the exponent alone, so a subnormal
@@ -1940,10 +1940,12 @@ auto write(char* buffer, Float value) noexcept -> char* {
     buffer += layout.start_pos;
     write_digits(buffer, dig.digits, !has_extra_digit, *d);
     buffer[bcd_size + has_extra_digit - 1] = last_digit;
-    unsigned point_pos = layout.point_pos;
-    move_bytes<bcd_size>(start + layout.shift_pos, start + point_pos);
-    start[point_pos] = '.';
-    return buffer + layout.end_pos[num_digits + has_extra_digit - 1];
+    char* point = start + layout.point_pos;
+    move_bytes<bcd_size>(start + layout.shift_pos, point);
+    *point = '.';
+    char* end = buffer + layout.end_pos[num_digits + has_extra_digit - 1];
+    end[1] = '0';
+    return end + (point == end ? 2 : 0);
   }
 
   buffer += has_extra_digit;
