@@ -1384,6 +1384,7 @@ auto write(char* buffer, Float value) noexcept -> char* {
     memmove(start + layout.shift_pos, point, bcd_size);
     *point = '.';
     char* end = buffer + layout.end_pos[num_digits + has_extra_digit - 1];
+    end[1] = '0';
     return end + (point == end ? 2 : 0);
   }
 
