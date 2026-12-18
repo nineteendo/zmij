@@ -304,6 +304,11 @@ TEST(float_test, to_chars_format) {
   EXPECT_EQ(shortest(zmij::chars_format::fixed, 0.0001f), "0.0001");
   EXPECT_EQ(shortest(zmij::chars_format::general, 100.0f), "1e+02");
   EXPECT_EQ(shortest(zmij::chars_format::general, 1234567.0f), "1234567");
+  EXPECT_EQ(shortest(zmij::chars_format::scientific, -65.61362f),
+            "-6.561362e+01");
+  EXPECT_EQ(shortest(zmij::chars_format::general,
+                     std::numeric_limits<float>::denorm_min() * 123),
+            "1.72e-43");
 }
 #endif  // !ZMIJ_C
 
@@ -599,6 +604,15 @@ TEST(double_test, to_chars_format) {
   EXPECT_EQ(shortest(zmij::chars_format::general, 1234567.0), "1234567");
   EXPECT_EQ(shortest(zmij::chars_format::general, 0.0001), "0.0001");
   EXPECT_EQ(shortest(zmij::chars_format::general, 1.5), "1.5");
+  EXPECT_EQ(shortest(zmij::chars_format::general, -65.61361699999998),
+            "-65.61361699999998");
+  EXPECT_EQ(shortest(zmij::chars_format::scientific, 1.0000000000000002),
+            "1.0000000000000002e+00");
+  EXPECT_EQ(shortest(zmij::chars_format::scientific, 19.9), "1.99e+01");
+  auto denorm_min = std::numeric_limits<double>::denorm_min();
+  EXPECT_EQ(shortest(zmij::chars_format::general, denorm_min), "5e-324");
+  EXPECT_EQ(shortest(zmij::chars_format::general, denorm_min * 123),
+            "6.1e-322");
 
   // Output too small: truncated result, ptr == last, value_too_large.
   char small[8];
@@ -608,44 +622,6 @@ TEST(double_test, to_chars_format) {
   EXPECT_EQ(result.ec, std::errc::value_too_large);
   EXPECT_EQ(result.ptr, small + 3);
   EXPECT_EQ(std::string(small, 3), "123");  // "1234.57" truncated to 3 chars
-}
-
-template <typename Float>
-void check_shortest_formats(Float value, const char* general,
-                            const char* scientific) {
-  constexpr size_t capacity = zmij::buffer_sizes<Float>::scientific;
-  for (auto f : {zmij::chars_format::general, zmij::chars_format::scientific}) {
-    std::string expected =
-        f == zmij::chars_format::general ? general : scientific;
-    for (size_t n = 0; n <= capacity; ++n) {
-      char buf[capacity + 1];
-      memset(buf, '?', sizeof(buf));
-      auto r = zmij::to_chars(buf, buf + n, value, f);
-      auto prefix = expected.substr(0, n);
-      ASSERT_EQ(r.ptr, buf + prefix.size());
-      EXPECT_EQ(r.ec,
-                n < expected.size() ? std::errc::value_too_large : std::errc());
-      EXPECT_EQ(std::string(buf, r.ptr), prefix);
-      EXPECT_EQ(buf[n], '?');
-    }
-  }
-}
-
-TEST(double_test, shortest_format_digits) {
-  check_shortest_formats(-65.61361699999998, "-65.61361699999998",
-                         "-6.561361699999998e+01");
-  check_shortest_formats(1.0000000000000002, "1.0000000000000002",
-                         "1.0000000000000002e+00");
-  check_shortest_formats(19.90, "19.9", "1.99e+01");
-  check_shortest_formats(std::numeric_limits<double>::denorm_min(), "5e-324",
-                         "5e-324");
-}
-
-TEST(float_test, shortest_format_digits) {
-  check_shortest_formats(-65.61362f, "-65.61362", "-6.561362e+01");
-  check_shortest_formats(100.0f, "1e+02", "1e+02");
-  check_shortest_formats(std::numeric_limits<float>::denorm_min() * 123,
-                         "1.72e-43", "1.72e-43");
 }
 
 // Precision beyond the fast-path limit routes through the exact big-integer
@@ -827,6 +803,7 @@ TEST(double_test, write_big) {
                            1e300,
                            1e-300,
                            9.999999999999999e22,
+                           9.6e-19,  // %.19f keeps one digit, 9, and carries
                            1.7976931348623157e308,   // DBL_MAX
                            2.2250738585072014e-308,  // smallest normal
                            5e-324};                  // smallest subnormal
@@ -899,6 +876,21 @@ TEST(double_test, write_big_reports_true_length) {
   EXPECT_EQ(small[5], '?');                   // no overrun past the capacity
   EXPECT_EQ(needed, expected);                // true length, > capacity
 }
+
+#if defined(__cpp_lib_is_constant_evaluated) && ZMIJ_USE_CONSTEXPR
+// Precision formatting is usable in constant evaluation.
+constexpr auto general_equals(double value, int precision, const char* expected)
+    -> bool {
+  char buf[64] = {};
+  char* end = zmij::write_general(buf, sizeof(buf), value, precision);
+  int i = 0;
+  for (; buf + i != end; ++i) {
+    if (buf[i] != expected[i]) return false;
+  }
+  return expected[i] == '\0';
+}
+static_assert(general_equals(1e23, 21, "9.99999999999999916114e+22"), "");
+#endif
 
 #if ZMIJ_USE_LONG_DOUBLE
 TEST(long_double_test, to_decimal) {

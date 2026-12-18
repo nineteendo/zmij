@@ -87,18 +87,12 @@ inline auto to_chars_hex(char* first, char* last, float value, int precision)
   return to_chars_hex(first, last, double(value), precision);
 }
 
-// Writes 8 (uint32_t) or 16 (uint64_t) zero-padded digits and returns the
-// length of the field excluding trailing zeros.
-template <typename UInt>
-auto write_padded_digits(char* buffer, UInt value) noexcept -> int;
-
 // Writes the significand right-aligned at end and returns its first digit.
 // num_digits excludes trailing zeros. The full length is end - first.
 template <typename Float>
 inline auto write_significand(char* end, uint64_t value,
                               int& num_digits) noexcept -> char* {
   using traits = float_traits<Float>;
-  constexpr int width = traits::max_digits10;
   constexpr uint64_t threshold =
       traits::num_bits == 32 ? uint64_t(1e8) : uint64_t(1e16);
   assert(value != 0 && value < threshold * 10);
@@ -109,7 +103,7 @@ inline auto write_significand(char* end, uint64_t value,
     num_digits = 1;
     return end - 1;
   }
-  char* first = end - width;
+  char* first = end - traits::max_digits10;
   int hi_digits = write_padded_digits(first, sig / 10);
   char* trimmed_end = last ? end : first + hi_digits;
   // Normal significands usually have at most one leading zero in this field.
