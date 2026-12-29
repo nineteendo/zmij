@@ -3213,7 +3213,6 @@ static ZMIJ_INLINE void head4_write(const head4_tables* t4, char* out,
 }
 
 typedef struct {
-  m128i mul10k;  // 10^4 in the low 32 bits of each lane
   // ceil(2^90 / 1e8), a memory operand for both splits: x * it has x / 1e8
   // above bit 90 and (x mod 1e8) / 1e8 below, exact to x * 0.0076 / 2^90.
   uint64_t mul90;
@@ -3387,11 +3386,11 @@ typedef struct {
   m128i high_one;
   m128i high100;
   m128i moddiv10;
-  m128i mul10k;
 #  endif  // ZMIJ_USE_SSE4_1
   m128i div10k;
   m128i neg10k;
   m128i zeros;
+  m128i mul10k;
 #  if !ZMIJ_USE_SSE4_1
   // 10^lz for lz = 16 - len in [0, 15]: scaling a len-digit value by it moves
   // the MSD into the top digit of the 16-digit field.
@@ -3492,12 +3491,12 @@ static const int_data int_static_data = {
     ZMIJ_SPLAT32(1 << 16),
     ZMIJ_SPLAT32(100u << 16),
     ZMIJ_SPLAT16(10 * (1 << 8) - 1),
-    ZMIJ_SPLAT64(10000),
 #  endif  // ZMIJ_USE_SSE4_1
     ZMIJ_SPLAT64(div10k_sig),
     // neg10k and zeros, which cannot be named in a static initializer.
     ZMIJ_SPLAT64((uint32_t)((1ull << 32) - 10000)),
     ZMIJ_SPLAT64((uint64_t)(0x0101010101010101u * '0')),
+    ZMIJ_SPLAT64(10000),
 #  if !ZMIJ_USE_SSE4_1
     {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
      10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
@@ -3581,7 +3580,6 @@ static const int_data int_static_data = {
 #if ZMIJ_USE_U64_LANE_CHAIN
     // .u64_lane =
     {
-        ZMIJ_SPLAT64(10000),
         12379400392853802749ull,
 #  if ZMIJ_USE_SSE4_1
         {
@@ -4312,7 +4310,7 @@ static ZMIJ_INLINE char* write_unsigned64(char* out, uint64_t value) {
   uint64_t g1 = (uint64_t)(p2 >> 90);       // digits 1..4, <= 1844
   uint32_t f_a = (uint32_t)(p2 >> 58) + 1;  // digits 5..12
 
-  const __m128i mul10k = _mm_load_si128((const __m128i*)&d->u64_lane.mul10k);
+  const __m128i mul10k = _mm_load_si128((const __m128i*)&d->mul10k);
   __m128i x = _mm_set_epi64x((int64_t)f_b, (int64_t)f_a);  // lane 0 a
   __m128i s1 = _mm_mul_epu32(x, mul10k);   // G2 | G4
   __m128i s2 = _mm_mul_epu32(s1, mul10k);  // G3 | G5
