@@ -2731,84 +2731,65 @@ static ZMIJ_INLINE char* do_write_fixed(double value, char* buffer,
   bool is_normal = (unsigned)(bin_exp - 1) < (unsigned)(double_exp_mask - 1);
   if (ZMIJ_UNLIKELY(!is_normal)) {
     if (bin_exp != 0) return write_inf_nan(buffer, bin_sig != 0);
-    if (bin_sig == 0) return write_zero(buffer, precision);  // e.g. 0.000
-    normalize(&bin_sig, &bin_exp, double_num_sig_bits);
+    return write_zero(buffer, precision);  // zero or subnormal, e.g. 0.000
   }
 
   int value_exp = (int)(bin_exp - double_exp_offset);
   bin_sig |= double_implicit_bit;
 
-  // Scale to 18 significant digits, retaining the fraction for later rounding.
-  int dec_exp = compute_dec_exp(value_exp + double_num_sig_bits, true) - 17;
-  scaled_value scaled =
-      scale(bin_sig, value_exp, dec_exp, double_num_sig_bits, d);
-  // A one-too-small dec_exp estimate leaves 19 significant digits, so derive
-  // the count (and the exact leading exponent) from the truncated integral.
-  uint64_t integral = scaled.integral;
-  bool has_fraction = (scaled.fraction | scaled.fraction_tail) != 0;
-  int num_scaled_digits = 18 + (integral >= pow10s[18]);
-  int lead_exp = dec_exp + num_scaled_digits - 1;
-  int num_digits = lead_exp + 1 + precision;  // significant digits to emit
-
-  if (ZMIJ_UNLIKELY(num_digits <= 0)) {
-    // |value| < 10**-precision, so it rounds to 0, or up to 10**-precision iff
-    // |value| > 0.5 * 10**-precision (a tie rounds to even, i.e. 0).
-    char* end = write_zero(buffer, precision);
-    uint64_t half = 5 * pow10s[17];
-    if (num_scaled_digits == 18 && lead_exp == -precision - 1 &&
-        (half < integral || (half == integral && has_fraction))) {
-      end[-1] = '1';
-    }
-    return end;
+  // The product of the significand and 10**precision, both normalized to 64
+  // bits, is exact. Its high half has all integral bits if the result has up to
+  // 18 digits: value * 10**precision = product / 2**(64 + point_shift).
+  const int sig_shift = 63 - double_num_sig_bits;
+  int log2_pow = (precision * 217706) >> 16;  // floor(log2(10**precision))
+  int point_shift = sig_shift - 1 - log2_pow - value_exp;
+  if (ZMIJ_UNLIKELY(point_shift > 64))  // |value| < 0.5 * 10**-precision
+    return write_zero(buffer, precision);
+  uint64_t dec_sig = (uint64_t)1e18;
+  if (ZMIJ_LIKELY(point_shift >= 3)) {  // otherwise at least 2**60
+    uint128_t product =
+        umul128(bin_sig << sig_shift, pow10s[precision] << (63 - log2_pow));
+    uint64_t product_hi = hi64(product);
+    // Shift right in two steps since point_shift can be 64.
+    scaled_value scaled = {product_hi >> 1 >> (point_shift - 1),
+                           product_hi << (64 - point_shift), lo64(product)};
+    dec_sig = round_even(scaled);
+    if (dec_sig == 0) return write_zero(buffer, precision);
   }
-
-  if (ZMIJ_UNLIKELY(num_digits > 18)) {
+  if (ZMIJ_UNLIKELY(dec_sig >= pow10s[18])) {
     // The largest result is -DBL_MAX with 18 fractional digits: 329 chars.
     size_t size = do_write_big(start, 329, value, precision, zmij_format_fixed);
     return start + size;
   }
 
-  uint64_t dec_sig;
-  if (num_digits < num_scaled_digits) {
-    // Round the dropped decimal digits and retained fraction in one pass.
-    uint64_t pow = pow10s[num_scaled_digits - num_digits];
-    dec_sig = integral / pow;
-    uint64_t remainder = integral - dec_sig * pow;
-    uint64_t half = pow / 2;
-    bool round_up = half < remainder ||
-                    (half == remainder && (has_fraction || (dec_sig & 1) != 0));
-    dec_sig += round_up;
-  } else {
-    dec_sig = round_even(scaled);
-  }
-  if (dec_sig >= pow10s[num_digits]) {  // carry to next power of ten
-    ++lead_exp;
-    dec_sig /= 10;
-  }
+  // The estimate from the binary exponent is at most one digit too small, even
+  // if rounding carried to the next power of ten.
+  int num_digits =
+      compute_dec_exp(value_exp + double_num_sig_bits, true) + 1 + precision;
+  assert(num_digits >= 0);  // since dec_sig != 0
+  num_digits += dec_sig >= pow10s[num_digits];
+  assert(dec_sig < pow10s[num_digits]);
   dec_sig *= pow10s[18 - num_digits];
   unsigned lo = (unsigned)(dec_sig % 100);
   dec_digits_double dig = to_digits_double(dec_sig / 100, d);
 
-  int num_int_digits = lead_exp + 1;
-  int total = num_int_digits + precision;  // significant digits + zero padding
-
+  int num_int_digits = num_digits - precision;
   if (num_int_digits <= 0) {  // |value| < 1: "0." + leading zeros + digits
     write2(buffer, '0', '.');
-    memset(buffer + 2, '0', (size_t)-num_int_digits);
+    memset(buffer + 2, '0', 17);  // at most 17 leading zeros
     buffer += 2 - num_int_digits;
     write_digits_double(buffer, dig.digits, false, d);
     memcpy(buffer + 16, digits2(lo), 2);
-    return buffer + total;
+    return buffer + num_digits;
   }
 
   write_digits_double(buffer, dig.digits, false, d);
   memcpy(buffer + 16, digits2(lo), 2);
-  buffer[18] = '0';  // at most one carry digit
-  if (precision == 0) return buffer + total;
+  if (precision == 0) return buffer + num_digits;
   memmove(buffer + num_int_digits + 1, buffer + num_int_digits,
           (size_t)precision);
   buffer[num_int_digits] = '.';
-  return buffer + total + 1;
+  return buffer + num_digits + 1;
 }
 
 // Shared implementation of the public write_hex entry points. `num_bits` is a
@@ -3169,7 +3150,7 @@ static_assert(!ZMIJ_USE_FMA || ZMIJ_USE_SSE4_1, "FMA requires SSE4.1");
 // The u64 kernel in write_unsigned64: the 20-digit grid as five 4-digit groups,
 // two group chains running side by side in the two 64-bit lanes of an XMM
 // register. Other configurations, NEON included, keep the 16 + 4 peel.
-#define ZMIJ_USE_U64_LANE_CHAIN (ZMIJ_USE_SSE4_1 && ZMIJ_USE_INT128)
+#define ZMIJ_USE_U64_LANE_CHAIN (ZMIJ_USE_SSE && ZMIJ_USE_INT128)
 
 // Reads a data member that NEON loads from memory, since materializing a
 // 64-bit immediate there takes mov + 3 movk; elsewhere it is the immediate
@@ -3237,15 +3218,22 @@ static ZMIJ_INLINE void head4_write(const head4_tables* t4, char* out,
 }
 
 typedef struct {
-  m128i mul10k;  // 10^4 in the low 32 bits of each lane
   // ceil(2^90 / 1e8), a memory operand for both splits: x * it has x / 1e8
   // above bit 90 and (x mod 1e8) / 1e8 below, exact to x * 0.0076 / 2^90.
   uint64_t mul90;
+#  if ZMIJ_USE_SSE4_1
   // Window shuffles by digit count. to_ascii_4x4 leaves the vector as
   // [G2 G4 G3 G5] with each group's digits reversed within its 32-bit lane.
   // Entry c lays digits 5..20 out in print order dropping the first 16 - c
   // bytes (none for c >= 16), zeros after.
   ZMIJ_ALIGNAS(16) uint8_t window[21][16];
+#  else
+  // Lane 0, digits 5..12, holds the leading digit of the low 16 digits
+  // (below 1e8 the kernel puts digits 13..20 there too) and is shifted to
+  // drop its leading zeros; lane 1 is stored apart. Indexed by digit count.
+  uint64_t lead_shift[21];
+  uint8_t lane1_off[21];
+#  endif
   // By digit count: the body's offset, the head digits max(c - 16, 0).
   uint8_t body_off[21];
 } u64_lane_tables;
@@ -3403,11 +3391,11 @@ typedef struct {
   m128i high_one;
   m128i high100;
   m128i moddiv10;
-  m128i mul10k;
 #  endif  // ZMIJ_USE_SSE4_1
   m128i div10k;
   m128i neg10k;
   m128i zeros;
+  m128i mul10k;
 #  if !ZMIJ_USE_SSE4_1
   // 10^lz for lz = 16 - len in [0, 15]: scaling a len-digit value by it moves
   // the MSD into the top digit of the 16-digit field.
@@ -3508,12 +3496,12 @@ static const int_data int_static_data = {
     ZMIJ_SPLAT32(1 << 16),
     ZMIJ_SPLAT32(100u << 16),
     ZMIJ_SPLAT16(10 * (1 << 8) - 1),
-    ZMIJ_SPLAT64(10000),
 #  endif  // ZMIJ_USE_SSE4_1
     ZMIJ_SPLAT64(div10k_sig),
     // neg10k and zeros, which cannot be named in a static initializer.
     ZMIJ_SPLAT64((uint32_t)((1ull << 32) - 10000)),
     ZMIJ_SPLAT64((uint64_t)(0x0101010101010101u * '0')),
+    ZMIJ_SPLAT64(10000),
 #  if !ZMIJ_USE_SSE4_1
     {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
      10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
@@ -3597,8 +3585,8 @@ static const int_data int_static_data = {
 #if ZMIJ_USE_U64_LANE_CHAIN
     // .u64_lane =
     {
-        ZMIJ_SPLAT64(10000),
         12379400392853802749ull,
+#  if ZMIJ_USE_SSE4_1
         {
             {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
              0x80, 0x80, 0x80, 0x80, 0x80},
@@ -3634,6 +3622,11 @@ static const int_data int_static_data = {
             {3, 2, 1, 0, 11, 10, 9, 8, 7, 6, 5, 4, 15, 14, 13, 12},
             {3, 2, 1, 0, 11, 10, 9, 8, 7, 6, 5, 4, 15, 14, 13, 12},
         },
+#  else
+        {64, 56, 48, 40, 32, 24, 16, 8, 0, 56, 48,
+         40, 32, 24, 16, 8,  0,  0,  0, 0, 0},
+        {8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+#  endif
         {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4},
     },
     // .head4 =
@@ -4302,22 +4295,33 @@ static ZMIJ_INLINE char* write_unsigned64(char* out, uint64_t value) {
   // from a 32-bit fraction allow 42.9 units of 2^-32 of error and get
   // under 2. Each pmuludq by 10^4 puts one digit group in the high 32
   // bits of each 64-bit lane and the next fraction in the low 32 bits.
-  // The count is consumed only at the end, by the window shuffle and the
-  // store offset, so the first product starts from v at once.
+  // The count is consumed only at the end, by the window shuffle (the
+  // lane shift on plain SSE2) and the store offsets, so the first product
+  // starts from v at once.
   uint64_t c = count_digits(v, d);
   uint128_t p1 = (uint128_t)v * d->u64_lane.mul90;
   uint64_t q = (uint64_t)(p1 >> 90);        // v / 1e8, < 1.85e11
   uint32_t f_b = (uint32_t)(p1 >> 58) + 1;  // digits 13..20
-  uint128_t p2 = (uint128_t)q * d->u64_lane.mul90;
+  uint64_t hi = q;
+#  if !ZMIJ_USE_SSE4_1
+  // Plain SSE2 left-aligns by shifting lane 0, so lane 0 has to hold the
+  // leading digit of the low 16: below 1e8, where q is zero, the second
+  // product is v's once more and lane 0 gets digits 13..20 too. The asm
+  // keeps GCC from branching around that product.
+  hi = q != 0 ? q : v;
+  ZMIJ_ASM(("" : "+r"(hi)));
+#  endif
+  uint128_t p2 = (uint128_t)hi * d->u64_lane.mul90;
   uint64_t g1 = (uint64_t)(p2 >> 90);       // digits 1..4, <= 1844
   uint32_t f_a = (uint32_t)(p2 >> 58) + 1;  // digits 5..12
 
-  const __m128i mul10k = _mm_load_si128((const __m128i*)&d->u64_lane.mul10k);
+  const __m128i mul10k = _mm_load_si128((const __m128i*)&d->mul10k);
   __m128i x = _mm_set_epi64x((int64_t)f_b, (int64_t)f_a);  // lane 0 a
   __m128i s1 = _mm_mul_epu32(x, mul10k);   // G2 | G4
   __m128i s2 = _mm_mul_epu32(s1, mul10k);  // G3 | G5
   __m128i g = _mm_castps_si128(_mm_shuffle_ps(
       _mm_castsi128_ps(s1), _mm_castsi128_ps(s2), _MM_SHUFFLE(3, 1, 3, 1)));
+#  if ZMIJ_USE_SSE4_1
   __m128i ascii = to_ascii_4x4(g, d);  // [G2 G4 G3 G5], reversed within
   // The head is G1's four digits, left-aligned at out; the window
   // shuffle puts digits 5..20 in print order, left-aligned for c <= 16,
@@ -4327,6 +4331,22 @@ static ZMIJ_INLINE char* write_unsigned64(char* out, uint64_t value) {
   head4_write(&d->head4, out, g1, c, &d->frac100);
   _mm_storeu_si128((__m128i*)(out + d->u64_lane.body_off[c]),
                    _mm_shuffle_epi8(ascii, window));
+#  else
+  // [G2 G3 G4 G5]; lane 0, shifted by count to drop its leading zeros, goes
+  // to the body offset, and lane 1 as it is right behind lane 0's digits -
+  // past the end for c <= 8, where lane 0 already holds them all.
+  __m128i bcd =
+      int_to_bcd_4x4(_mm_shuffle_epi32(g, _MM_SHUFFLE(3, 1, 2, 0)), d);
+  __m128i ascii =
+      _mm_or_si128(bcd, _mm_load_si128((const __m128i*)&d->zeros));
+  __m128i lead = _mm_srl_epi64(
+      ascii, _mm_loadl_epi64((const __m128i*)&d->u64_lane.lead_shift[c]));
+  head4_write(&d->head4, out, g1, c, &d->frac100);
+  _mm_storel_epi64((__m128i*)(out + d->u64_lane.body_off[c]), lead);
+  __m128 lane1 = _mm_castsi128_ps(ascii);
+  ZMIJ_ASM(("" : "+x"(lane1)));  // movhps, or Clang shuffles lane 1 down.
+  _mm_storeh_pi((__m64*)(out + d->u64_lane.lane1_off[c]), lane1);
+#  endif
   return out + c;
 #elif ZMIJ_USE_SSE || ZMIJ_USE_NEON
   // We peel off the last four digits and always write them at the end,
